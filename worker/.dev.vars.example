@@ -1,0 +1,2 @@
+# Copy to .dev.vars for local `wrangler dev` overrides (never commit .dev.vars).
+# ALLOWED_ORIGINS=http://localhost:5173

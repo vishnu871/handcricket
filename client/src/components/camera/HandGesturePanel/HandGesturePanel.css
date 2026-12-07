@@ -1,0 +1,91 @@
+.hand-gesture-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid #ffffff1f;
+  border-radius: 12px;
+  background: #0b2118;
+  color: #f5f2e9;
+}
+
+.hand-gesture-unavailable {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #9db2a1;
+  font-size: 13px;
+}
+
+.hand-gesture-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hand-gesture-header strong {
+  display: block;
+  font-size: 12px;
+  letter-spacing: 2px;
+}
+
+.hand-gesture-header span {
+  color: #9db2a1;
+  font-size: 12px;
+}
+
+.hand-gesture-header button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 14px;
+  border: 1px solid #e9bd6877;
+  border-radius: 9px;
+  background: transparent;
+  color: #e9bd68;
+  font-weight: 800;
+  letter-spacing: 1px;
+  cursor: pointer;
+}
+
+.hand-gesture-header button.active {
+  background: #e9bd6826;
+}
+
+.hand-gesture-header button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hand-gesture-body {
+  display: grid;
+  grid-template-columns: 160px 1fr;
+  gap: 14px;
+  margin-top: 12px;
+  align-items: center;
+}
+
+.hand-gesture-body video {
+  width: 160px;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  border-radius: 10px;
+  background: #000;
+  transform: scaleX(-1);
+}
+
+.hand-gesture-readout {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.hand-gesture-error {
+  margin: 10px 0 0;
+  color: #ff9d8f;
+  font-size: 13px;
+}
+
+@media (max-width: 520px) {
+  .hand-gesture-body {
+    grid-template-columns: 1fr;
+  }
+}

@@ -1,0 +1,38 @@
+# Dependencies
+**/node_modules/
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+.dev.vars
+.dev.vars.*
+!**/.dev.vars.example
+
+# Build output
+**/dist/
+**/dist-ssr/
+
+# Cloudflare local state
+**/.wrangler/
+
+# Logs and temporary files
+*.log
+*.local
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Temporary inspection files
+client/frontend-inspection.txt
+client/frontend-inspection-2.txt
+client/hand-cricket-inspection.txt
+client/hand-detection-integration.txt
+
+
+# Stray shell/redirect files
+tatus*

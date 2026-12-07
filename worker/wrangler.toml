@@ -1,0 +1,22 @@
+name = "hand-cricket-multiplayer"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+# Comma separated list of browser origins allowed to open /ws and call /health.
+# Add every frontend origin you use. A leading wildcard works: https://*.vercel.app
+[vars]
+ALLOWED_ORIGINS = "https://handcricket-dusky.vercel.app,http://localhost:5173,http://127.0.0.1:5173"
+STALE_ROOM_MINUTES = "30"
+LOBBY_GRACE_MINUTES = "1"
+MATCH_GRACE_MINUTES = "5"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "RoomCoordinator"
+
+# SQLite-backed Durable Objects work on the Workers free plan.
+# If your live worker already has a RoomCoordinator migration, see the README
+# ("Existing deployment and migrations") before running deploy.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomCoordinator"]

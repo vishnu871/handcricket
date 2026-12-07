@@ -2,6 +2,7 @@
 import { useState } from "react";
 import RoomSetup from "../../components/multiplayer/RoomSetup/RoomSetup";
 import CameraSetup from "../../components/multiplayer/CameraSetup/CameraSetup";
+import OnlineMatch from "../../components/multiplayer/OnlineMatch/OnlineMatch";
 import useMultiplayer from "../../hooks/useMultiplayer";
 
 import "./Home.css";
@@ -14,11 +15,17 @@ export default function Home() {
     loading,
     error,
     notice,
+    localStream,
     remoteStream,
     peerStatus,
+    ballEvent,
     createRoom,
     joinRoom,
     markReady,
+    startMatch,
+    selectNumber,
+    startSecondInnings,
+    requestRematch,
     connectPeer,
     disconnectPeer,
     leaveRoom,
@@ -59,6 +66,26 @@ export default function Home() {
     );
   }
 
+  if (room.match) {
+    return (
+      <OnlineMatch
+        room={room}
+        myPlayer={myPlayer}
+        opponent={opponent}
+        localStream={localStream}
+        remoteStream={remoteStream}
+        ballEvent={ballEvent}
+        loading={loading}
+        error={error}
+        notice={notice}
+        onSelectNumber={selectNumber}
+        onStartSecondInnings={startSecondInnings}
+        onRematch={requestRematch}
+        onLeave={leaveRoom}
+      />
+    );
+  }
+
   if (bothReady) {
     return (
       <CameraSetup
@@ -71,6 +98,10 @@ export default function Home() {
         onConnectPeer={connectPeer}
         onDisconnectPeer={disconnectPeer}
         onLeave={leaveRoom}
+        isHost={room.myPlayerId === room.hostPlayerId}
+        onStartMatch={startMatch}
+        starting={loading}
+        error={error}
       />
     );
   }

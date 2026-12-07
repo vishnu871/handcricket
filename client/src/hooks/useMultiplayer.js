@@ -1,9 +1,15 @@
-
 import { useCallback, useEffect, useRef, useState } from "react";
-import { io } from "socket.io-client";
 
-const SERVER_URL =
-  import.meta.env.VITE_SERVER_URL || "http://localhost:5000";
+// Native WebSocket client for the Cloudflare Worker (RoomCoordinator Durable Object).
+// VITE_WS_URL example: wss://hand-cricket-multiplayer.<account>.workers.dev
+const RAW_WS_URL = import.meta.env.VITE_WS_URL || "ws://localhost:8787";
+const WS_BASE = RAW_WS_URL.replace(/\/+$/, "").replace(/\/ws$/, "");
+const HTTP_BASE = WS_BASE.replace(/^ws/, "http");
+
+const SESSION_KEY = "hand-cricket-session";
+const REQUEST_TIMEOUT_MS = 10000;
+const HEALTH_INTERVAL_MS = 15000;
+const MAX_RECONNECT_ATTEMPTS = 6;
 
 const RTC_CONFIGURATION = {
   iceServers: [
@@ -12,8 +18,41 @@ const RTC_CONFIGURATION = {
   ],
 };
 
+function loadSession() {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(session) {
+  try {
+    window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Storage can be unavailable (private mode). Reconnect then only works while connected.
+  }
+}
+
+function clearSession() {
+  try {
+    window.sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export default function useMultiplayer() {
   const socketRef = useRef(null);
+  const intentionalCloseRef = useRef(false);
+  const pendingJoinRef = useRef(null);
+  const pendingRequestsRef = useRef(new Map());
+  const requestCounterRef = useRef(0);
+  const reconnectAttemptsRef = useRef(0);
+  const reconnectTimerRef = useRef(null);
+  const sessionRef = useRef(null);
+
   const peerRef = useRef(null);
   const localStreamRef = useRef(null);
   const pendingOfferRef = useRef(null);
@@ -22,24 +61,34 @@ export default function useMultiplayer() {
   const myPlayerIdRef = useRef(null);
   const roomRef = useRef(null);
 
-  const [connected, setConnected] = useState(false);
+  const [serverOnline, setServerOnline] = useState(false);
+  const [socketOpen, setSocketOpen] = useState(false);
   const [room, setRoom] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
   const [peerStatus, setPeerStatus] = useState("disconnected");
+  const [ballEvent, setBallEvent] = useState(null);
+
+  // Before a room exists there is no socket, so "connected" means the server answers /health.
+  const connected = room ? socketOpen : serverOnline;
 
   const updateRoom = useCallback((snapshot) => {
     if (!snapshot) return;
-
-    const updatedRoom = {
-      ...snapshot,
-      myPlayerId: myPlayerIdRef.current,
-    };
-
+    const updatedRoom = { ...snapshot, myPlayerId: myPlayerIdRef.current };
     roomRef.current = updatedRoom;
     setRoom(updatedRoom);
+  }, []);
+
+  /* ---------- WebRTC (signaling goes through the room socket) ---------- */
+
+  const sendMessage = useCallback((type, payload = {}) => {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify({ type, ...payload }));
+    return true;
   }, []);
 
   const closePeerConnection = useCallback(() => {
@@ -50,7 +99,6 @@ export default function useMultiplayer() {
       peerRef.current.close();
       peerRef.current = null;
     }
-
     pendingOfferRef.current = null;
     pendingIceRef.current = [];
     setRemoteStream(null);
@@ -60,7 +108,6 @@ export default function useMultiplayer() {
   const addPendingIceCandidates = useCallback(async (peer) => {
     const candidates = [...pendingIceRef.current];
     pendingIceRef.current = [];
-
     for (const candidate of candidates) {
       try {
         await peer.addIceCandidate(new RTCIceCandidate(candidate));
@@ -84,17 +131,14 @@ export default function useMultiplayer() {
 
     peer.ontrack = (event) => {
       const incomingStream = event.streams?.[0];
-
       if (incomingStream) {
         setRemoteStream(incomingStream);
       } else {
         setRemoteStream((currentStream) => {
           const stream = currentStream || new MediaStream();
-
           if (!stream.getTracks().some((track) => track.id === event.track.id)) {
             stream.addTrack(event.track);
           }
-
           return stream;
         });
       }
@@ -102,62 +146,44 @@ export default function useMultiplayer() {
 
     peer.onicecandidate = (event) => {
       if (event.candidate) {
-        socketRef.current?.emit("webrtc-ice-candidate", {
-          candidate: event.candidate,
-        });
+        sendMessage("webrtc-ice-candidate", { candidate: event.candidate });
       }
     };
 
     peer.onconnectionstatechange = () => {
       const state = peer.connectionState;
-
-      if (state === "connected") {
-        setPeerStatus("connected");
-      } else if (state === "connecting") {
-        setPeerStatus("connecting");
-      } else if (state === "failed") {
-        setPeerStatus("failed");
-      } else if (state === "disconnected") {
-        setPeerStatus("disconnected");
-      } else if (state === "closed") {
-        setPeerStatus("disconnected");
-      }
+      if (state === "connected") setPeerStatus("connected");
+      else if (state === "connecting") setPeerStatus("connecting");
+      else if (state === "failed") setPeerStatus("failed");
+      else if (state === "disconnected" || state === "closed") setPeerStatus("disconnected");
     };
 
     setPeerStatus("connecting");
     return peer;
-  }, []);
+  }, [sendMessage]);
 
   const handleIncomingOffer = useCallback(async (offer) => {
     if (!localStreamRef.current) {
       pendingOfferRef.current = offer;
       return;
     }
-
     try {
       const peer = createPeerConnection();
-
       await peer.setRemoteDescription(new RTCSessionDescription(offer));
       await addPendingIceCandidates(peer);
-
       const answer = await peer.createAnswer();
       await peer.setLocalDescription(answer);
-
-      socketRef.current?.emit("webrtc-answer", {
-        answer: peer.localDescription,
-      });
+      sendMessage("webrtc-answer", { answer: peer.localDescription });
     } catch (peerError) {
       console.error("WebRTC offer handling failed:", peerError);
       setPeerStatus("failed");
       setError("Unable to establish the video connection. Please retry.");
     }
-  }, [addPendingIceCandidates, createPeerConnection]);
+  }, [addPendingIceCandidates, createPeerConnection, sendMessage]);
 
   const handleIncomingAnswer = useCallback(async (answer) => {
     const peer = peerRef.current;
-
     if (!peer || peer.signalingState !== "have-local-offer") return;
-
     try {
       await peer.setRemoteDescription(new RTCSessionDescription(answer));
       await addPendingIceCandidates(peer);
@@ -170,12 +196,10 @@ export default function useMultiplayer() {
 
   const handleIncomingIce = useCallback(async (candidate) => {
     const peer = peerRef.current;
-
     if (!peer || !peer.remoteDescription) {
       pendingIceRef.current.push(candidate);
       return;
     }
-
     try {
       await peer.addIceCandidate(new RTCIceCandidate(candidate));
     } catch (peerError) {
@@ -183,188 +207,372 @@ export default function useMultiplayer() {
     }
   }, []);
 
-  useEffect(() => {
-    const socket = io(SERVER_URL, {
-      transports: ["websocket", "polling"],
-      reconnection: true,
-      reconnectionAttempts: 5,
-      reconnectionDelay: 1000,
-    });
+  /* ---------- Socket handling ---------- */
 
-    socketRef.current = socket;
+  const resetRoomState = useCallback(() => {
+    closePeerConnection();
+    roomRef.current = null;
+    myPlayerIdRef.current = null;
+    sessionRef.current = null;
+    clearSession();
+    setRoom(null);
+    setBallEvent(null);
+  }, [closePeerConnection]);
 
-    socket.on("connect", () => {
-      setConnected(true);
-      setError("");
-    });
-
-    socket.on("disconnect", () => {
-      setConnected(false);
-      setNotice("Connection to the server was interrupted.");
-    });
-
-    socket.on("connect_error", () => {
-      setConnected(false);
-      setError("Unable to connect to the game server.");
-    });
-
-    socket.on("room-updated", updateRoom);
-
-    socket.on("room-ready", (snapshot) => {
-      updateRoom(snapshot);
-      setNotice("Both players are ready.");
-    });
-
-    socket.on("webrtc-offer", ({ offer }) => {
-      if (offer) handleIncomingOffer(offer);
-    });
-
-    socket.on("webrtc-answer", ({ answer }) => {
-      if (answer) handleIncomingAnswer(answer);
-    });
-
-    socket.on("webrtc-ice-candidate", ({ candidate }) => {
-      if (candidate) handleIncomingIce(candidate);
-    });
-
-    socket.on("opponent-left", () => {
-      closePeerConnection();
-      setNotice("Your opponent has left the room.");
-    });
-
-    socket.on("room-closed", (payload) => {
-      closePeerConnection();
-      roomRef.current = null;
-      myPlayerIdRef.current = null;
-      setRoom(null);
-      setNotice(payload?.message || "The room has been closed.");
-    });
-
-    return () => {
-      closePeerConnection();
-      socket.removeAllListeners();
-      socket.disconnect();
-      socketRef.current = null;
-    };
+  const handleServerMessage = useCallback((message) => {
+    switch (message.type) {
+      case "joined": {
+        myPlayerIdRef.current = message.playerId;
+        sessionRef.current = {
+          roomCode: message.room.roomCode,
+          playerId: message.playerId,
+          token: message.token,
+        };
+        saveSession(sessionRef.current);
+        reconnectAttemptsRef.current = 0;
+        updateRoom(message.room);
+        setError("");
+        if (message.rejoined) setNotice("Reconnected to the room.");
+        pendingJoinRef.current?.resolve(roomRef.current);
+        pendingJoinRef.current = null;
+        break;
+      }
+      case "error": {
+        if (pendingJoinRef.current) {
+          pendingJoinRef.current.reject(new Error(message.message || "Unable to join the room."));
+          pendingJoinRef.current = null;
+        } else {
+          setError(message.message || "Something went wrong.");
+        }
+        break;
+      }
+      case "ack": {
+        const pending = pendingRequestsRef.current.get(message.reqId);
+        if (pending) {
+          pendingRequestsRef.current.delete(message.reqId);
+          window.clearTimeout(pending.timer);
+          if (message.success) pending.resolve(message);
+          else pending.reject(new Error(message.message || "Request failed."));
+        }
+        break;
+      }
+      case "room-updated":
+        updateRoom(message.room);
+        break;
+      case "room-ready":
+        updateRoom(message.room);
+        setNotice("Both players are ready.");
+        break;
+      case "match-started":
+        updateRoom(message.room);
+        setBallEvent(null);
+        setNotice("");
+        break;
+      case "ball-result": {
+        updateRoom(message.room);
+        const ball = message.ball;
+        if (ball) {
+          setBallEvent({
+            id: `${message.room.match?.inningsNumber}-${ball.ballNumber}-${ball.over}-${Date.now()}`,
+            result: ball.wicket ? "wicket" : ball.runs,
+          });
+        }
+        break;
+      }
+      case "notice":
+        setNotice(message.message || "");
+        break;
+      case "opponent-left":
+        closePeerConnection();
+        setNotice("Your opponent has left the room.");
+        break;
+      case "room-closed": {
+        const closedMessage = message.message || "The room has been closed.";
+        intentionalCloseRef.current = true;
+        socketRef.current?.close();
+        resetRoomState();
+        setNotice(closedMessage);
+        break;
+      }
+      case "webrtc-offer":
+        if (message.offer) handleIncomingOffer(message.offer);
+        break;
+      case "webrtc-answer":
+        if (message.answer) handleIncomingAnswer(message.answer);
+        break;
+      case "webrtc-ice-candidate":
+        if (message.candidate) handleIncomingIce(message.candidate);
+        break;
+      default:
+        break;
+    }
   }, [
     closePeerConnection,
     handleIncomingAnswer,
     handleIncomingIce,
     handleIncomingOffer,
+    resetRoomState,
     updateRoom,
   ]);
 
-  const emitWithAcknowledgement = useCallback((eventName, payload) => {
-    return new Promise((resolve, reject) => {
-      const socket = socketRef.current;
-
-      if (!socket?.connected) {
-        reject(new Error("Not connected to the game server."));
-        return;
+  const closeSocket = useCallback(() => {
+    window.clearTimeout(reconnectTimerRef.current);
+    const socket = socketRef.current;
+    if (socket) {
+      intentionalCloseRef.current = true;
+      socket.onclose = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      try {
+        socket.close();
+      } catch {
+        // ignore
       }
-
-      const timeout = window.setTimeout(() => {
-        reject(new Error("The server did not respond. Please try again."));
-      }, 10000);
-
-      socket.emit(eventName, payload, (response) => {
-        window.clearTimeout(timeout);
-
-        if (!response?.success) {
-          reject(new Error(response?.message || "Request failed."));
-          return;
-        }
-
-        resolve(response);
-      });
+    }
+    socketRef.current = null;
+    setSocketOpen(false);
+    pendingRequestsRef.current.forEach((pending) => {
+      window.clearTimeout(pending.timer);
+      pending.reject(new Error("Connection closed."));
     });
+    pendingRequestsRef.current.clear();
   }, []);
 
-  const identifyCurrentPlayer = useCallback((snapshot, player) => {
-    const currentPlayer = snapshot.players.find(
-      (item) =>
-        item.name === player.name &&
-        item.teamName === player.teamName
-    );
+  const scheduleReconnectRef = useRef(null);
 
-    myPlayerIdRef.current = currentPlayer?.id || null;
+  // Opens a socket to the room Durable Object and sends the join message.
+  const openRoomSocket = useCallback((query, joinPayload) => {
+    return new Promise((resolve, reject) => {
+      closeSocket();
+      intentionalCloseRef.current = false;
 
-    return {
-      ...snapshot,
-      myPlayerId: myPlayerIdRef.current,
+      let socket;
+      try {
+        socket = new WebSocket(`${WS_BASE}/ws?${query}`);
+      } catch {
+        reject(new Error("Unable to connect to the game server."));
+        return;
+      }
+      socketRef.current = socket;
+
+      const timeout = window.setTimeout(() => {
+        if (pendingJoinRef.current) {
+          pendingJoinRef.current = null;
+          try {
+            socket.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error("The server did not respond. Please try again."));
+        }
+      }, REQUEST_TIMEOUT_MS);
+
+      pendingJoinRef.current = {
+        resolve: (value) => {
+          window.clearTimeout(timeout);
+          resolve(value);
+        },
+        reject: (reason) => {
+          window.clearTimeout(timeout);
+          reject(reason);
+        },
+      };
+
+      socket.onopen = () => {
+        setSocketOpen(true);
+        socket.send(JSON.stringify({ type: "join", ...joinPayload }));
+      };
+
+      socket.onmessage = (event) => {
+        let message;
+        try {
+          message = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        handleServerMessage(message);
+      };
+
+      socket.onerror = () => {
+        // onclose follows and handles the failure.
+      };
+
+      socket.onclose = () => {
+        if (socketRef.current !== socket) return;
+        setSocketOpen(false);
+
+        if (pendingJoinRef.current) {
+          pendingJoinRef.current.reject(new Error("Unable to connect to the game server."));
+          pendingJoinRef.current = null;
+          return;
+        }
+        if (intentionalCloseRef.current) return;
+        if (sessionRef.current) scheduleReconnectRef.current?.();
+      };
+    });
+  }, [closeSocket, handleServerMessage]);
+
+  const reconnect = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!session) return false;
+    try {
+      await openRoomSocket(`action=join&room=${session.roomCode}`, {
+        playerId: session.playerId,
+        token: session.token,
+      });
+      return true;
+    } catch (reconnectError) {
+      console.warn("Reconnect failed:", reconnectError);
+      return false;
+    }
+  }, [openRoomSocket]);
+
+  useEffect(() => {
+    scheduleReconnectRef.current = () => {
+      if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
+        resetRoomState();
+        setError("Lost connection to the room. Please create or join a room again.");
+        return;
+      }
+      reconnectAttemptsRef.current += 1;
+      const delay = Math.min(1000 * 2 ** (reconnectAttemptsRef.current - 1), 8000);
+      setNotice("Connection lost. Reconnecting...");
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = window.setTimeout(async () => {
+        const ok = await reconnect();
+        if (!ok && sessionRef.current) scheduleReconnectRef.current?.();
+      }, delay);
+    };
+  }, [reconnect, resetRoomState]);
+
+  // Poll /health so the setup screen can show whether the server is reachable.
+  useEffect(() => {
+    let cancelled = false;
+
+    const check = async () => {
+      try {
+        const response = await fetch(`${HTTP_BASE}/health`, { cache: "no-store" });
+        const body = await response.json();
+        if (!cancelled) setServerOnline(Boolean(body?.success));
+      } catch {
+        if (!cancelled) setServerOnline(false);
+      }
+    };
+
+    check();
+    const timer = window.setInterval(check, HEALTH_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
     };
   }, []);
 
-  const createRoom = useCallback(async (player) => {
-    setLoading(true);
-    setError("");
-    setNotice("");
-
-    try {
-      const response = await emitWithAcknowledgement("create-room", { player });
-      const identifiedRoom = identifyCurrentPlayer(response.room, player);
-      updateRoom(identifiedRoom);
-      return identifiedRoom;
-    } catch (requestError) {
-      setError(requestError.message);
-      return null;
-    } finally {
-      setLoading(false);
-    }
-  }, [emitWithAcknowledgement, identifyCurrentPlayer, updateRoom]);
-
-  const joinRoom = useCallback(async (roomCode, player) => {
-    setLoading(true);
-    setError("");
-    setNotice("");
-
-    try {
-      const response = await emitWithAcknowledgement("join-room", {
-        roomCode,
-        player,
+  // Resume the same seat after a page reload (same tab).
+  useEffect(() => {
+    const session = loadSession();
+    if (session?.roomCode && session.playerId && session.token) {
+      sessionRef.current = session;
+      myPlayerIdRef.current = session.playerId;
+      reconnect().then((ok) => {
+        if (!ok) {
+          resetRoomState();
+        }
       });
-
-      const identifiedRoom = identifyCurrentPlayer(response.room, player);
-      updateRoom(identifiedRoom);
-      return identifiedRoom;
-    } catch (requestError) {
-      setError(requestError.message);
-      return null;
-    } finally {
-      setLoading(false);
     }
-  }, [emitWithAcknowledgement, identifyCurrentPlayer, updateRoom]);
 
-  const markReady = useCallback(async (ready) => {
-    setLoading(true);
+    return () => {
+      closeSocket();
+      closePeerConnection();
+    };
+    // Run once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* ---------- Actions ---------- */
+
+  const request = useCallback((type, payload = {}) => {
+    return new Promise((resolve, reject) => {
+      const socket = socketRef.current;
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        reject(new Error("Not connected to the game server."));
+        return;
+      }
+      requestCounterRef.current += 1;
+      const reqId = requestCounterRef.current;
+      const timer = window.setTimeout(() => {
+        pendingRequestsRef.current.delete(reqId);
+        reject(new Error("The server did not respond. Please try again."));
+      }, REQUEST_TIMEOUT_MS);
+      pendingRequestsRef.current.set(reqId, { resolve, reject, timer });
+      socket.send(JSON.stringify({ type, reqId, ...payload }));
+    });
+  }, []);
+
+  const runAction = useCallback(async (action, { showLoading = true } = {}) => {
+    if (showLoading) setLoading(true);
     setError("");
-
     try {
-      const response = await emitWithAcknowledgement("player-ready", { ready });
-      updateRoom(response.room);
-      return response.room;
+      return await action();
     } catch (requestError) {
       setError(requestError.message);
       return null;
     } finally {
-      setLoading(false);
+      if (showLoading) setLoading(false);
     }
-  }, [emitWithAcknowledgement, updateRoom]);
+  }, []);
+
+  const createRoom = useCallback((player) => {
+    setNotice("");
+    return runAction(() => openRoomSocket("action=create", { player }));
+  }, [openRoomSocket, runAction]);
+
+  const joinRoom = useCallback((roomCode, player) => {
+    setNotice("");
+    return runAction(() => openRoomSocket(`action=join&room=${roomCode}`, { player }));
+  }, [openRoomSocket, runAction]);
+
+  const markReady = useCallback((ready) => runAction(() => request("ready", { ready })), [request, runAction]);
+
+  const startMatch = useCallback(() => runAction(() => request("start-match")), [request, runAction]);
+
+  const selectNumber = useCallback((number) => {
+    const match = roomRef.current?.match;
+    if (!match) return Promise.resolve(null);
+    return runAction(
+      () =>
+        request("select-number", {
+          number,
+          ballNo: match.currentInnings.balls + 1,
+          innings: match.inningsNumber,
+        }),
+      { showLoading: false },
+    );
+  }, [request, runAction]);
+
+  const startSecondInnings = useCallback(
+    () => runAction(() => request("start-second-innings"), { showLoading: false }),
+    [request, runAction],
+  );
+
+  const requestRematch = useCallback(
+    () => runAction(() => request("rematch"), { showLoading: false }),
+    [request, runAction],
+  );
 
   const connectPeer = useCallback(async (stream) => {
     const currentRoom = roomRef.current;
     const socket = socketRef.current;
 
-    if (!currentRoom || !socket?.connected) {
+    if (!currentRoom || !socket || socket.readyState !== WebSocket.OPEN) {
       throw new Error("Join a room and connect to the server first.");
     }
-
     if (!currentRoom.players || currentRoom.players.length !== 2) {
       throw new Error("Your opponent has not joined the room.");
     }
 
     closePeerConnection();
     localStreamRef.current = stream;
+    setLocalStream(stream);
 
     const peer = createPeerConnection();
 
@@ -373,10 +581,7 @@ export default function useMultiplayer() {
       try {
         const offer = await peer.createOffer();
         await peer.setLocalDescription(offer);
-
-        socket.emit("webrtc-offer", {
-          offer: peer.localDescription,
-        });
+        sendMessage("webrtc-offer", { offer: peer.localDescription });
       } catch (peerError) {
         closePeerConnection();
         throw peerError;
@@ -388,23 +593,26 @@ export default function useMultiplayer() {
     }
 
     return true;
-  }, [closePeerConnection, createPeerConnection, handleIncomingOffer]);
+  }, [closePeerConnection, createPeerConnection, handleIncomingOffer, sendMessage]);
 
   const disconnectPeer = useCallback(() => {
     localStreamRef.current = null;
+    setLocalStream(null);
     closePeerConnection();
   }, [closePeerConnection]);
 
   const leaveRoom = useCallback(() => {
-    socketRef.current?.emit("leave-room");
+    sendMessage("leave");
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((track) => track.stop());
+    }
     localStreamRef.current = null;
-    closePeerConnection();
-    myPlayerIdRef.current = null;
-    roomRef.current = null;
-    setRoom(null);
+    setLocalStream(null);
+    closeSocket();
+    resetRoomState();
     setError("");
     setNotice("");
-  }, [closePeerConnection]);
+  }, [closeSocket, resetRoomState, sendMessage]);
 
   return {
     connected,
@@ -412,11 +620,17 @@ export default function useMultiplayer() {
     loading,
     error,
     notice,
+    localStream,
     remoteStream,
     peerStatus,
+    ballEvent,
     createRoom,
     joinRoom,
     markReady,
+    startMatch,
+    selectNumber,
+    startSecondInnings,
+    requestRematch,
     connectPeer,
     disconnectPeer,
     leaveRoom,

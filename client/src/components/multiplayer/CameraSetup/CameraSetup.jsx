@@ -23,6 +23,10 @@ export default function CameraSetup({
   onConnectPeer,
   onDisconnectPeer,
   onLeave,
+  isHost = false,
+  onStartMatch,
+  starting = false,
+  error = "",
 }) {
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
@@ -118,16 +122,6 @@ export default function CameraSetup({
     stopCamera();
     onLeave();
   };
-
-  useEffect(() => {
-    return () => {
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((track) => track.stop());
-        localStreamRef.current = null;
-      }
-      onDisconnectPeer();
-    };
-  }, [onDisconnectPeer]);
 
   const remoteConnected = peerStatus === "connected" && Boolean(remoteStream);
 
@@ -301,6 +295,23 @@ export default function CameraSetup({
         <div className="camera-setup-network">
           <Wifi size={16} />
           <span>VIDEO STATUS: {peerStatus.toUpperCase()}</span>
+        </div>
+
+        <div className="camera-setup-start">
+          {isHost ? (
+            <button
+              type="button"
+              className="camera-setup-button primary"
+              onClick={onStartMatch}
+              disabled={starting || !connected}
+            >
+              {starting ? "STARTING..." : "START MATCH"}
+            </button>
+          ) : (
+            <p>Waiting for the host to start the match.</p>
+          )}
+          <small>The camera is optional. You can play with the number buttons.</small>
+          {error && <p className="camera-setup-error">{error}</p>}
         </div>
 
         <div className="camera-setup-actions">
